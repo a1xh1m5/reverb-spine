@@ -1,0 +1,208 @@
+/* @8spine-meta
+ * type: ARTWORK
+ * category: artworks
+ * featured: false
+ * trusted: false
+ * nsfw: false
+ */
+
+const YTM_BASE = 'https://music.youtube.com';
+const YTM_API_KEY = 'AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30';
+const CACHE_TTL_MS = 10 * 60 * 1000;
+const REQUEST_TIMEOUT_MS = 8000;
+const CLIENT = {
+  clientName: 'WEB_REMIX',
+  clientVersion: '1.20260304.03.00',
+  hl: 'en',
+  gl: 'US'
+};
+
+const cache = new Map();
+const inflight = new Map();
+
+function apiUrl(path) {
+  return YTM_BASE + '/youtubei/v1/' + path + '?key=' + YTM_API_KEY;
+}
+
+function requestJson(url, body) {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeout = setTimeout(function () {
+    if (controller) controller.abort();
+  }, REQUEST_TIMEOUT_MS);
+  const options = {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: YTM_BASE,
+      Referer: YTM_BASE + '/'
+    }
+  };
+  if (controller) options.signal = controller.signal;
+  options.body = JSON.stringify(body);
+
+  return fetch(url, options).then(function (response) {
+    if (!response.ok) throw new Error('YouTube Music request failed (' + response.status + ')');
+    return response.json();
+  }).finally(function () {
+    clearTimeout(timeout);
+  });
+}
+
+function normalizeAppleId(rawId) {
+  if (rawId === null || rawId === undefined) return null;
+  const value = String(rawId).trim();
+  if (!value) return null;
+  return value.toLowerCase().indexOf('apple:') === 0 ? value.slice(6) : value;
+}
+
+function appleRegion(country) {
+  const value = String(country || 'us').trim();
+  return /^[a-z]{2}$/i.test(value) ? value.toLowerCase() : 'us';
+}
+
+function readRuns(value) {
+  if (!value) return '';
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value.runs)) {
+    return value.runs.map(function (run) { return run && run.text ? run.text : ''; }).join('');
+  }
+  return value.simpleText || '';
+}
+
+function getAppleWebToken() {
+  return fetch('https://music.apple.com/us/browse').then(function (response) {
+    if (!response.ok) throw new Error('Apple Music page request failed');
+    return response.text();
+  }).then(function (html) {
+    const scriptMatch = html.match(/crossorigin\s+src="(\/assets\/index[^\"]+\.js[^\"]*)"/)
+      || html.match(/src="(\/assets\/index[^\"]+\.js[^\"]*)"/);
+    if (!scriptMatch || !scriptMatch[1]) throw new Error('Apple Music web script was not found');
+    return fetch('https://music.apple.com' + scriptMatch[1]);
+  }).then(function (response) {
+    if (!response.ok) throw new Error('Apple Music web script request failed');
+    return response.text();
+  }).then(function (source) {
+    const match = source.match(/(eyJ(?:hbGc|0eXAi)[^\"]+)"/);
+    if (!match || !match[1]) throw new Error('Apple Music web token was not found');
+    return match[1];
+  });
+}
+
+function appleAlbumTrack(albumId, country) {
+  const region = appleRegion(country);
+  const url = 'https://amp-api.music.apple.com/v1/catalog/'
+    + encodeURIComponent(region) + '/albums/'
+    + encodeURIComponent(albumId) + '/tracks?limit=10';
+
+  return getAppleWebToken().then(function (token) {
+    return fetch(url, {
+      headers: {
+        Authorization: 'Bearer ' + token,
+        Origin: 'https://music.apple.com'
+      }
+    });
+  }).then(function (response) {
+    if (!response.ok) throw new Error('Apple Music album lookup failed (' + response.status + ')');
+    return response.json();
+  }).then(function (payload) {
+    const rows = payload && Array.isArray(payload.data) ? payload.data : [];
+    for (let i = 0; i < rows.length; i += 1) {
+      const attributes = rows[i] && rows[i].attributes;
+      if (attributes) {
+        return {
+          title: attributes.name || '',
+          artist: attributes.artistName || ''
+        };
+      }
+    }
+    return null;
+  });
+}
+
+function videoIdFromRenderer(renderer) {
+  if (!renderer) return '';
+  const playlist = renderer.playlistItemData;
+  if (playlist && playlist.videoId) return String(playlist.videoId);
+  const overlay = renderer.overlay && renderer.overlay.musicItemThumbnailOverlayRenderer;
+  const content = overlay && overlay.content;
+  const button = content && content.musicPlayButtonRenderer;
+  const watch = button && button.playNavigationEndpoint && button.playNavigationEndpoint.watchEndpoint;
+  return watch && watch.videoId ? String(watch.videoId) : '';
+}
+
+function findYouTubeVideo(track) {
+  if (!track || !track.title) return Promise.resolve(null);
+  const query = (track.artist ? track.artist + ' - ' : '') + track.title + ' official music video';
+
+  return requestJson(apiUrl('search'), {
+    context: { client: CLIENT },
+    query: query,
+    params: 'EgWQAgiYAQqKAwjZARBYAQ%3D%3D'
+  }).then(function (payload) {
+    const root = payload && payload.contents && payload.contents.tabbedSearchResultsRenderer;
+    const tabs = root && root.tabs;
+    const tab = Array.isArray(tabs) && tabs[0] && tabs[0].tabRenderer;
+    const content = tab && tab.content && tab.content.sectionListRenderer;
+    const sections = content && content.contents;
+
+    if (!Array.isArray(sections)) return null;
+    for (let i = 0; i < sections.length; i += 1) {
+      const shelf = sections[i] && (sections[i].musicShelfRenderer || sections[i].musicCardShelfRenderer);
+      if (!shelf) continue;
+      const rows = shelf.contents || (shelf.title ? [] : []);
+      if (!Array.isArray(rows)) continue;
+
+      for (let j = 0; j < rows.length; j += 1) {
+        const renderer = rows[j].musicResponsiveListItemRenderer;
+        if (!renderer) continue;
+        const id = videoIdFromRenderer(renderer);
+        if (id) return 'https://www.youtube.com/watch?v=' + encodeURIComponent(id);
+      }
+    }
+    return null;
+  });
+}
+
+function getAnimatedArtwork(rawId, country) {
+  const albumId = normalizeAppleId(rawId);
+  if (!albumId) return Promise.resolve(null);
+
+  const key = 'album:' + albumId + ':' + appleRegion(country);
+  const now = Date.now();
+  const saved = cache.get(key);
+  if (saved && now - saved.at < CACHE_TTL_MS) return Promise.resolve(saved.value);
+  if (inflight.has(key)) return inflight.get(key);
+
+  const pending = appleAlbumTrack(albumId, country)
+    .then(findYouTubeVideo)
+    .then(function (url) {
+      cache.set(key, { value: url, at: Date.now() });
+      return url;
+    }, function (error) {
+      console.error('YTM animated artwork lookup failed:', error);
+      cache.set(key, { value: null, at: Date.now() });
+      return null;
+    }).finally(function () {
+      inflight.delete(key);
+    });
+
+  inflight.set(key, pending);
+  return pending;
+}
+
+return {
+  id: 'ytm-animated',
+  name: 'YTM Animated',
+  author: 'alx12',
+  version: '0.1.0',
+  description: 'Finds a YouTube Music video to use as animated album artwork.',
+  type: 'ARTWORK',
+
+  getAnimatedArtwork: function (albumId, country, type) {
+    return getAnimatedArtwork(albumId, country);
+  },
+
+  getAnimatedArtistArtwork: function (artistId, country, type) {
+    return Promise.resolve(null);
+  }
+};
