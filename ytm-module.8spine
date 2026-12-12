@@ -235,6 +235,33 @@ function getQuality(context, requested) {
 function mediaFromPlayer(payload, quality) {
   const streaming = payload && payload.streamingData;
   if (!streaming) return null;
+
+  const formats = [];
+  const adaptive = Array.isArray(streaming.adaptiveFormats) ? streaming.adaptiveFormats : [];
+  const progressive = Array.isArray(streaming.formats) ? streaming.formats : [];
+  for (let i = 0; i < adaptive.length; i += 1) {
+    const item = adaptive[i];
+    if (item && item.url && item.mimeType && item.mimeType.toLowerCase().indexOf('audio/mp4') === 0) formats.push(item);
+  }
+  for (let j = 0; j < progressive.length; j += 1) {
+    const item = progressive[j];
+    const mime = item && item.mimeType ? item.mimeType.toLowerCase() : '';
+    if (item && item.url && mime.indexOf('video/mp4') === 0 && mime.indexOf('mp4a') !== -1) formats.push(item);
+  }
+
+  if (formats.length > 0) {
+    formats.sort(function (a, b) {
+      return (Number(a.bitrate) || 0) - (Number(b.bitrate) || 0);
+    });
+    const selected = quality === 'LOW' ? formats[0] : formats[formats.length - 1];
+    return {
+      streamUrl: selected.url,
+      streamType: 'direct',
+      mimeType: selected.mimeType || 'audio/mp4',
+      bitrate: Number(selected.bitrate) || null
+    };
+  }
+
   if (streaming.hlsManifestUrl) {
     return {
       streamUrl: streaming.hlsManifestUrl,
@@ -243,32 +270,15 @@ function mediaFromPlayer(payload, quality) {
       bitrate: null
     };
   }
-
-  const formats = [];
-  const adaptive = Array.isArray(streaming.adaptiveFormats) ? streaming.adaptiveFormats : [];
-  const progressive = Array.isArray(streaming.formats) ? streaming.formats : [];
-  for (let i = 0; i < adaptive.length; i += 1) {
-    const item = adaptive[i];
-    if (item && item.url && item.mimeType && item.mimeType.indexOf('audio/mp4') === 0) formats.push(item);
+  if (streaming.dashManifestUrl) {
+    return {
+      streamUrl: streaming.dashManifestUrl,
+      streamType: 'dash',
+      mimeType: 'application/dash+xml',
+      bitrate: null
+    };
   }
-  if (formats.length === 0) {
-    for (let j = 0; j < progressive.length; j += 1) {
-      const item = progressive[j];
-      if (item && item.url && item.mimeType && item.mimeType.indexOf('video/mp4') === 0 && item.mimeType.indexOf('mp4a') !== -1) formats.push(item);
-    }
-  }
-  if (formats.length === 0) return null;
-
-  formats.sort(function (a, b) {
-    return (Number(a.bitrate) || 0) - (Number(b.bitrate) || 0);
-  });
-  const selected = quality === 'LOW' ? formats[0] : formats[formats.length - 1];
-  return {
-    streamUrl: selected.url,
-    streamType: 'direct',
-    mimeType: selected.mimeType || 'audio/mp4',
-    bitrate: Number(selected.bitrate) || null
-  };
+  return null;
 }
 
 function getTrackStreamUrl(trackId, quality, context) {
@@ -277,17 +287,33 @@ function getTrackStreamUrl(trackId, quality, context) {
   const effectiveQuality = getQuality(context, quality);
   const signal = context && context.signal;
 
+  let lastIssue = '';
+
   function tryPlayer(clientIndex) {
-    if (clientIndex >= CLIENTS.length) return Promise.reject(new Error('No directly playable format was returned'));
+    if (signal && signal.aborted) return Promise.reject(new Error('Playback request was cancelled'));
+    if (clientIndex >= CLIENTS.length) return Promise.reject(new Error(lastIssue || 'YouTube returned no usable direct audio or manifest URL. This video may need an unavailable playback token or a different player client.'));
     return requestJson(apiUrl('player'), {
       context: { client: CLIENTS[clientIndex] },
-      videoId: id
+      videoId: id,
+      contentCheckOk: true,
+      racyCheckOk: true,
+      playbackContext: { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } }
     }, signal).then(function (payload) {
       const status = payload && payload.playabilityStatus;
       const state = status && status.status;
-      if (state !== 'OK') return tryPlayer(clientIndex + 1);
+      if (state !== 'OK') {
+        lastIssue = (status && status.reason) || ('Player status: ' + (state || 'unknown'));
+        return tryPlayer(clientIndex + 1);
+      }
       const media = mediaFromPlayer(payload, effectiveQuality);
-      if (!media || !media.streamUrl) return tryPlayer(clientIndex + 1);
+      if (!media || !media.streamUrl) {
+        const streaming = payload && payload.streamingData;
+        const rows = streaming && (streaming.adaptiveFormats || streaming.formats);
+        lastIssue = Array.isArray(rows) && rows.length
+          ? 'YouTube returned formats without directly usable URLs (ciphered formats are not supported by this module).'
+          : 'YouTube returned no audio formats or media manifest for this client.';
+        return tryPlayer(clientIndex + 1);
+      }
       const details = payload.videoDetails || {};
       return {
         streamUrl: media.streamUrl,
@@ -306,7 +332,9 @@ function getTrackStreamUrl(trackId, quality, context) {
           albumCover: null
         }
       };
-    }, function () {
+    }, function (error) {
+      if (signal && signal.aborted) throw new Error('Playback request was cancelled');
+      lastIssue = error && error.message ? error.message : 'Player request failed';
       return tryPlayer(clientIndex + 1);
     });
   }
