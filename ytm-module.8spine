@@ -6,10 +6,15 @@
  * nsfw: false
  */
 
-const MODULE_VERSION = '0.1.0';
+const MODULE_VERSION = '0.2.0';
 const YTM_BASE = 'https://music.youtube.com';
 const YTM_API_KEY = 'AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30';
 const API_TIMEOUT_MS = 10000;
+const PLAYER_TIMEOUT_MS = 6000;
+const PROBE_TIMEOUT_MS = 5000;
+const VISITOR_TTL_MS = 20 * 60 * 1000;
+const PREVIEW_GATE_BYTES = 1024 * 1024;
+const PLAYER_HOSTS = [YTM_BASE, 'https://www.youtube.com'];
 const CLIENTS = [
   {
     clientName: 'IOS',
@@ -37,23 +42,30 @@ const CLIENTS = [
     gl: 'US'
   }
 ];
-const CLIENT = CLIENTS[0];
+const CLIENT = CLIENTS[2];
+const PLAYER_CLIENTS = [CLIENTS[0], CLIENTS[1]];
+const PLAYER_USER_AGENTS = [
+  'com.google.ios.youtube/20.22.1 (iPhone16,2; U; CPU iOS 18_5 like Mac OS X)',
+  'com.google.android.youtube/20.22.36 (Linux; U; Android 15)'
+];
+let cachedVisitorData = null;
+let cachedVisitorDataAt = 0;
+let visitorDataRequest = null;
+const lastServedSources = new Map();
 
 function apiUrl(path) {
   return YTM_BASE + '/youtubei/v1/' + path + '?key=' + YTM_API_KEY;
 }
 
-function requestJson(url, body, signal) {
+function requestJson(url, body, signal, userAgent, timeoutMs) {
   const controller = new AbortController();
   let timeoutId = null;
   let abortHandler = null;
   const options = {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Origin: YTM_BASE,
-      Referer: YTM_BASE + '/'
-    },
+    headers: userAgent
+      ? { 'Content-Type': 'application/json', 'User-Agent': userAgent }
+      : { 'Content-Type': 'application/json', Origin: YTM_BASE, Referer: YTM_BASE + '/' },
     body: JSON.stringify(body),
     signal: controller.signal
   };
@@ -65,7 +77,7 @@ function requestJson(url, body, signal) {
       signal.addEventListener('abort', abortHandler);
     }
   }
-  timeoutId = setTimeout(function () { controller.abort(); }, API_TIMEOUT_MS);
+  timeoutId = setTimeout(function () { controller.abort(); }, Number(timeoutMs) || API_TIMEOUT_MS);
 
   return fetch(url, options).then(function (response) {
     if (!response.ok) throw new Error('YouTube Music request failed (' + response.status + ')');
@@ -74,6 +86,38 @@ function requestJson(url, body, signal) {
     clearTimeout(timeoutId);
     if (signal && abortHandler) signal.removeEventListener('abort', abortHandler);
   });
+}
+
+function rememberVisitorData(payload) {
+  const value = payload && payload.responseContext && payload.responseContext.visitorData;
+  if (value) {
+    cachedVisitorData = value;
+    cachedVisitorDataAt = Date.now();
+  }
+}
+
+function getVisitorData() {
+  if (cachedVisitorData && Date.now() - cachedVisitorDataAt < VISITOR_TTL_MS) {
+    return Promise.resolve(cachedVisitorData);
+  }
+  if (visitorDataRequest) return visitorDataRequest;
+
+  visitorDataRequest = requestJson(apiUrl('visitor_id'), {
+    context: { client: CLIENTS[2] }
+  }, null, null, 2500).then(function (payload) {
+    rememberVisitorData(payload);
+    return cachedVisitorData;
+  }, function () {
+    return null;
+  }).finally(function () {
+    visitorDataRequest = null;
+  });
+  return visitorDataRequest;
+}
+
+function resetVisitorData() {
+  cachedVisitorData = null;
+  cachedVisitorDataAt = 0;
 }
 
 function readText(value) {
@@ -204,6 +248,7 @@ function getSearchTracks(query, limit, signal) {
       query: term,
       params: 'EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D'
     }, signal).then(function (payload) {
+      rememberVisitorData(payload);
       const tracks = searchRows(payload);
       if (tracks.length) return tracks;
       return runSearch(clientIndex + 1);
@@ -232,53 +277,204 @@ function getQuality(context, requested) {
   return String(value || requested || 'HIGH').toUpperCase();
 }
 
-function mediaFromPlayer(payload, quality) {
+function playerRequestUrl(host) {
+  return host + '/youtubei/v1/player?prettyPrint=false&key=' + YTM_API_KEY;
+}
+
+function fetchPlayerData(trackId, clientIndex, signal) {
+  return getVisitorData().then(function (visitorData) {
+    const client = Object.assign({}, PLAYER_CLIENTS[clientIndex]);
+    if (visitorData) client.visitorData = visitorData;
+    let lastError = null;
+
+    function requestHost(hostIndex) {
+      if (signal && signal.aborted) return Promise.reject(new Error('Playback request was cancelled'));
+      if (hostIndex >= PLAYER_HOSTS.length) {
+        return Promise.reject(lastError || new Error('Player request failed on both YouTube hosts'));
+      }
+      return requestJson(playerRequestUrl(PLAYER_HOSTS[hostIndex]), {
+        context: { client: client },
+        videoId: trackId,
+        contentCheckOk: true,
+        racyCheckOk: true
+      }, signal, PLAYER_USER_AGENTS[clientIndex], PLAYER_TIMEOUT_MS).then(function (payload) {
+        rememberVisitorData(payload);
+        return payload;
+      }, function (error) {
+        if (signal && signal.aborted) throw new Error('Playback request was cancelled');
+        lastError = error;
+        return requestHost(hostIndex + 1);
+      });
+    }
+
+    return requestHost(0);
+  });
+}
+
+function formatSize(format) {
+  const exact = Number(format && format.contentLength);
+  if (exact > 0) return exact;
+  const bitrate = Number(format && (format.averageBitrate || format.bitrate)) || 0;
+  const durationMs = Number(format && format.approxDurationMs) || 0;
+  return Math.floor(bitrate * durationMs / 8000);
+}
+
+function fileCandidate(source, format, payload) {
+  return {
+    payload: payload,
+    source: source,
+    url: format.url,
+    mimeType: format.mimeType || 'audio/mp4',
+    bitrate: Number(format.bitrate || format.averageBitrate) || 0,
+    size: formatSize(format),
+    isHls: false
+  };
+}
+
+function hlsCandidate(source, url, payload) {
+  return {
+    payload: payload,
+    source: source,
+    url: url,
+    mimeType: 'application/vnd.apple.mpegurl',
+    bitrate: 0,
+    size: 0,
+    isHls: true
+  };
+}
+
+function bestAudioFormat(payload, quality) {
   const streaming = payload && payload.streamingData;
-  if (!streaming) return null;
+  const rows = streaming && Array.isArray(streaming.adaptiveFormats) ? streaming.adaptiveFormats : [];
+  const formats = rows.filter(function (format) {
+    return format && format.url && String(format.mimeType || '').toLowerCase().indexOf('audio/mp4') === 0;
+  });
+  if (!formats.length) return null;
+  formats.sort(function (a, b) {
+    return (Number(a.bitrate) || 0) - (Number(b.bitrate) || 0);
+  });
+  return quality === 'LOW' ? formats[0] : formats[formats.length - 1];
+}
 
-  const formats = [];
-  const adaptive = Array.isArray(streaming.adaptiveFormats) ? streaming.adaptiveFormats : [];
-  const progressive = Array.isArray(streaming.formats) ? streaming.formats : [];
-  for (let i = 0; i < adaptive.length; i += 1) {
-    const item = adaptive[i];
-    if (item && item.url && item.mimeType && item.mimeType.toLowerCase().indexOf('audio/mp4') === 0) formats.push(item);
-  }
-  for (let j = 0; j < progressive.length; j += 1) {
-    const item = progressive[j];
-    const mime = item && item.mimeType ? item.mimeType.toLowerCase() : '';
-    if (item && item.url && mime.indexOf('video/mp4') === 0 && mime.indexOf('mp4a') !== -1) formats.push(item);
-  }
-
-  if (formats.length > 0) {
-    formats.sort(function (a, b) {
-      return (Number(a.bitrate) || 0) - (Number(b.bitrate) || 0);
-    });
-    const selected = quality === 'LOW' ? formats[0] : formats[formats.length - 1];
-    return {
-      streamUrl: selected.url,
-      streamType: 'direct',
-      mimeType: selected.mimeType || 'audio/mp4',
-      bitrate: Number(selected.bitrate) || null
-    };
-  }
-
-  if (streaming.hlsManifestUrl) {
-    return {
-      streamUrl: streaming.hlsManifestUrl,
-      streamType: 'hls',
-      mimeType: 'application/vnd.apple.mpegurl',
-      bitrate: null
-    };
-  }
-  if (streaming.dashManifestUrl) {
-    return {
-      streamUrl: streaming.dashManifestUrl,
-      streamType: 'dash',
-      mimeType: 'application/dash+xml',
-      bitrate: null
-    };
+function progressiveFormat(payload) {
+  const streaming = payload && payload.streamingData;
+  const rows = streaming && Array.isArray(streaming.formats) ? streaming.formats : [];
+  for (let i = 0; i < rows.length; i += 1) {
+    const format = rows[i];
+    const mime = String(format && format.mimeType || '').toLowerCase();
+    if (format && format.url && mime.indexOf('video/mp4') === 0 && mime.indexOf('mp4a') !== -1) return format;
   }
   return null;
+}
+
+function buildCandidates(payloads, quality) {
+  const ios = payloads[0];
+  const android = payloads[1];
+  const iosStreaming = ios && ios.streamingData;
+  const androidStreaming = android && android.streamingData;
+  const candidates = [];
+  const iosAudio = bestAudioFormat(ios, quality);
+  const androidAudio = bestAudioFormat(android, quality);
+  const androidProgressive = progressiveFormat(android);
+
+  if (iosStreaming && iosStreaming.hlsManifestUrl) candidates.push(hlsCandidate('ios-hls', iosStreaming.hlsManifestUrl, ios));
+  if (androidProgressive) candidates.push(fileCandidate('android-progressive', androidProgressive, android));
+  if (androidAudio) candidates.push(fileCandidate('android-audio', androidAudio, android));
+  if (iosAudio) candidates.push(fileCandidate('ios-audio', iosAudio, ios));
+  if (androidStreaming && androidStreaming.hlsManifestUrl) candidates.push(hlsCandidate('android-hls', androidStreaming.hlsManifestUrl, android));
+  return candidates;
+}
+
+function timedFetch(url, options, timeoutMs, signal) {
+  const controller = new AbortController();
+  const requestOptions = Object.assign({}, options || {}, { signal: controller.signal });
+  let timer = null;
+  let abortHandler = null;
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else {
+      abortHandler = function () { controller.abort(); };
+      signal.addEventListener('abort', abortHandler);
+    }
+  }
+  const timeout = new Promise(function (_, reject) {
+    timer = setTimeout(function () {
+      controller.abort();
+      reject(new Error('Media probe timed out'));
+    }, timeoutMs);
+  });
+  return Promise.race([fetch(url, requestOptions), timeout]).finally(function () {
+    clearTimeout(timer);
+    if (signal && abortHandler) signal.removeEventListener('abort', abortHandler);
+  });
+}
+
+function probeOffset(size) {
+  const afterPreview = PREVIEW_GATE_BYTES + 64 * 1024;
+  if (!size) return afterPreview;
+  if (size > afterPreview + 64 * 1024) return Math.max(afterPreview, Math.floor(size * 0.6));
+  return Math.max(0, size - 2);
+}
+
+function probeFile(media, signal) {
+  const offset = probeOffset(media.size);
+  return timedFetch(media.url, {
+    method: 'GET',
+    headers: { Range: 'bytes=' + offset + '-' + (offset + 1) }
+  }, PROBE_TIMEOUT_MS, signal).then(function (response) {
+    if (response.status === 416) {
+      const range = response.headers && response.headers.get('content-range') || '';
+      const total = Number((range.match(/\/(\d+)$/) || [])[1]) || 0;
+      if (total && total !== media.size) {
+        const retryOffset = probeOffset(total);
+        return timedFetch(media.url, {
+          method: 'GET',
+          headers: { Range: 'bytes=' + retryOffset + '-' + (retryOffset + 1) }
+        }, PROBE_TIMEOUT_MS, signal).then(function (retry) {
+          return retry.status === 200 || retry.status === 206 ? 'ok' : retry.status === 401 || retry.status === 403 || retry.status === 404 || retry.status === 410 ? 'bad' : 'unknown';
+        });
+      }
+    }
+    if (response.status === 200 || response.status === 206) return 'ok';
+    if (response.status === 401 || response.status === 403 || response.status === 404 || response.status === 410) return 'bad';
+    return 'unknown';
+  });
+}
+
+function absoluteMediaUrl(base, path) {
+  if (/^https?:\/\//i.test(path)) return path;
+  const origin = (String(base).match(/^(https?:\/\/[^/]+)/i) || [])[1] || '';
+  if (path.charAt(0) === '/') return origin + path;
+  return String(base).replace(/[^/]*$/, '') + path;
+}
+
+function probePlaylist(url, signal) {
+  return timedFetch(url, {}, PROBE_TIMEOUT_MS, signal).then(function (response) {
+    if (!response.ok) return response.status === 401 || response.status === 403 || response.status === 404 || response.status === 410 ? 'bad' : 'unknown';
+    return response.text().then(function (text) {
+      const body = String(text || '').trim();
+      if (body.indexOf('#EXTM3U') !== 0) return 'bad';
+      if (body.indexOf('#EXTINF') !== -1) return 'ok';
+      const lines = body.split(/\r?\n/);
+      let variant = '';
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i].trim();
+        if (line && line.charAt(0) !== '#') { variant = line; break; }
+      }
+      if (!variant) return 'bad';
+      return timedFetch(absoluteMediaUrl(url, variant), {}, PROBE_TIMEOUT_MS, signal).then(function (variantResponse) {
+        if (!variantResponse.ok) return variantResponse.status === 401 || variantResponse.status === 403 || variantResponse.status === 404 || variantResponse.status === 410 ? 'bad' : 'unknown';
+        return variantResponse.text().then(function (variantText) {
+          return String(variantText || '').indexOf('#EXTINF') !== -1 ? 'ok' : 'bad';
+        });
+      });
+    });
+  });
+}
+
+function checkCandidate(media, signal) {
+  const check = media.isHls ? probePlaylist(media.url, signal) : probeFile(media, signal);
+  return check.catch(function () { return 'unknown'; });
 }
 
 function getTrackStreamUrl(trackId, quality, context) {
@@ -286,60 +482,81 @@ function getTrackStreamUrl(trackId, quality, context) {
   if (!id) return Promise.reject(new Error('A YouTube video ID is required'));
   const effectiveQuality = getQuality(context, quality);
   const signal = context && context.signal;
+  const cacheKey = id + ':' + effectiveQuality;
+  const recent = lastServedSources.get(cacheKey);
+  const avoidSource = recent && Date.now() - recent.at < 2 * 60 * 1000 ? recent.source : null;
+  const failures = [];
+  let unverified = null;
 
-  let lastIssue = '';
-
-  function tryPlayer(clientIndex) {
+  function resolveAttempt(attempt) {
     if (signal && signal.aborted) return Promise.reject(new Error('Playback request was cancelled'));
-    if (clientIndex >= CLIENTS.length) return Promise.reject(new Error(lastIssue || 'YouTube returned no usable direct audio or manifest URL. This video may need an unavailable playback token or a different player client.'));
-    return requestJson(apiUrl('player'), {
-      context: { client: CLIENTS[clientIndex] },
-      videoId: id,
-      contentCheckOk: true,
-      racyCheckOk: true,
-      playbackContext: { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } }
-    }, signal).then(function (payload) {
-      const status = payload && payload.playabilityStatus;
-      const state = status && status.status;
-      if (state !== 'OK') {
-        lastIssue = (status && status.reason) || ('Player status: ' + (state || 'unknown'));
-        return tryPlayer(clientIndex + 1);
-      }
-      const media = mediaFromPlayer(payload, effectiveQuality);
-      if (!media || !media.streamUrl) {
-        const streaming = payload && payload.streamingData;
-        const rows = streaming && (streaming.adaptiveFormats || streaming.formats);
-        lastIssue = Array.isArray(rows) && rows.length
-          ? 'YouTube returned formats without directly usable URLs (ciphered formats are not supported by this module).'
-          : 'YouTube returned no audio formats or media manifest for this client.';
-        return tryPlayer(clientIndex + 1);
-      }
-      const details = payload.videoDetails || {};
-      return {
-        streamUrl: media.streamUrl,
-        streamType: media.streamType,
-        mimeType: media.mimeType,
-        audioQuality: media.bitrate ? String(Math.round(media.bitrate / 1000)) + ' kbps' : 'Unknown',
-        qualityVerified: !!media.bitrate,
-        provider: 'YouTube Music',
-        track: {
-          id: id,
-          sourceId: id,
-          title: details.title || 'YouTube Music track',
-          artist: details.author || 'YouTube Music',
-          album: null,
-          duration: Number(details.lengthSeconds) || 0,
-          albumCover: null
+    if (attempt > 0) resetVisitorData();
+    return Promise.all(PLAYER_CLIENTS.map(function (client, clientIndex) {
+      return fetchPlayerData(id, clientIndex, signal).then(function (payload) {
+        const status = payload && payload.playabilityStatus;
+        if (!status || status.status !== 'OK') {
+          failures.push(client.clientName + ': ' + (status && status.reason || status && status.status || 'no player status'));
+          return null;
         }
-      };
-    }, function (error) {
+        return payload;
+      }, function (error) {
+        failures.push(client.clientName + ': ' + (error && error.message || 'player request failed'));
+        return null;
+      });
+    })).then(function (payloads) {
       if (signal && signal.aborted) throw new Error('Playback request was cancelled');
-      lastIssue = error && error.message ? error.message : 'Player request failed';
-      return tryPlayer(clientIndex + 1);
+      const candidates = buildCandidates(payloads, effectiveQuality);
+      if (avoidSource && candidates.length > 1) {
+        candidates.sort(function (a, b) {
+          if (a.source === avoidSource) return 1;
+          if (b.source === avoidSource) return -1;
+          return 0;
+        });
+      }
+      if (!candidates.length) {
+        if (attempt === 0) return resolveAttempt(1);
+        throw new Error('YouTube returned no HLS, progressive MP4, or direct MP4 audio candidates. ' + failures.join('; '));
+      }
+      return Promise.all(candidates.map(function (candidate) {
+        return checkCandidate(candidate, signal).then(function (verdict) {
+          return { media: candidate, verdict: verdict };
+        });
+      })).then(function (results) {
+        if (signal && signal.aborted) throw new Error('Playback request was cancelled');
+        for (let i = 0; i < results.length; i += 1) {
+          if (results[i].verdict === 'ok') return results[i].media;
+          failures.push(results[i].media.source + ': ' + results[i].verdict);
+          if (results[i].verdict === 'unknown' && !unverified) unverified = results[i].media;
+        }
+        if (attempt === 0) return resolveAttempt(1);
+        if (unverified) return unverified;
+        throw new Error('YouTube returned media URLs, but every candidate was rejected by the playback probe. ' + failures.join('; '));
+      });
     });
   }
 
-  return tryPlayer(0);
+  return resolveAttempt(0).then(function (media) {
+    lastServedSources.set(cacheKey, { source: media.source, at: Date.now() });
+    const payload = media.payload || null;
+    const details = payload && payload.videoDetails || {};
+    return {
+      streamUrl: media.url,
+      streamType: media.isHls ? 'hls' : 'direct',
+      mimeType: media.mimeType,
+      audioQuality: media.bitrate ? String(Math.round(media.bitrate / 1000)) + ' kbps' : 'Unknown',
+      qualityVerified: !!media.bitrate,
+      provider: 'YouTube Music',
+      track: {
+        id: id,
+        sourceId: id,
+        title: details.title || 'YouTube Music track',
+        artist: details.author || 'YouTube Music',
+        album: null,
+        duration: Number(details.lengthSeconds) || 0,
+        albumCover: null
+      }
+    };
+  });
 }
 
 function getAlbum(albumId) {
