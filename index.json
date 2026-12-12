@@ -1,6 +1,6 @@
 {
-  "category:modules": [ 
-	  {
+  "category:modules": [
+    {
       "id": "lumen",
       "name": "lumen",
       "download": "lumen.8spine",
@@ -11,6 +11,35 @@
       "tags": ["HI-RES", "DOBLY ATMOS", "TIDAL", "ISRC-RESOLUTION"],
       "featured": true,
       "trusted": true
+    }
+  ],
+  "category:artworks": [
+    {
+      "id": "fluid",
+      "name": "fluid",
+      "pkg": "com.8spine.module.fluid",
+      "file": "fluid.8spine",
+      "download": "fluid.8spine",
+      "version": "v1.0.0",
+      "code": 100,
+      "type": "ARTWORK",
+      "author": "alx12",
+      "description": "Animated album artwork: Apple Music editorial video with TIDAL video-cover fallback via ISRC.",
+      "tags": ["APPLE MUSIC", "TIDAL", "ANIMATED ARTWORK"],
+      "featured": false,
+      "trusted": false,
+      "nsfw": false,
+      "size": 10058,
+      "lang": "all",
+      "folder": ".",
+      "sources": [
+        {
+          "name": "fluid",
+          "lang": "all",
+          "id": "fluid",
+          "baseUrl": "."
+        }
+      ]
     }
   ]
 }
