@@ -10,16 +10,34 @@ const MODULE_VERSION = '0.1.0';
 const YTM_BASE = 'https://music.youtube.com';
 const YTM_API_KEY = 'AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30';
 const API_TIMEOUT_MS = 10000;
-const CLIENT = {
-  clientName: 'IOS',
-  clientVersion: '20.22.1',
-  deviceMake: 'Apple',
-  deviceModel: 'iPhone16,2',
-  osName: 'iPhone',
-  osVersion: '18.5.0.22F76',
-  hl: 'en',
-  gl: 'US'
-};
+const CLIENTS = [
+  {
+    clientName: 'IOS',
+    clientVersion: '20.22.1',
+    deviceMake: 'Apple',
+    deviceModel: 'iPhone16,2',
+    osName: 'iPhone',
+    osVersion: '18.5.0.22F76',
+    hl: 'en',
+    gl: 'US'
+  },
+  {
+    clientName: 'ANDROID',
+    clientVersion: '20.22.36',
+    androidSdkVersion: 35,
+    osName: 'Android',
+    osVersion: '15',
+    hl: 'en',
+    gl: 'US'
+  },
+  {
+    clientName: 'WEB_REMIX',
+    clientVersion: '1.20260304.03.00',
+    hl: 'en',
+    gl: 'US'
+  }
+];
+const CLIENT = CLIENTS[0];
 
 function apiUrl(path) {
   return YTM_BASE + '/youtubei/v1/' + path + '?key=' + YTM_API_KEY;
@@ -128,40 +146,77 @@ function mapSearchRenderer(renderer) {
 }
 
 function searchRows(payload) {
-  const contents = payload && payload.contents;
-  const tabs = contents && contents.tabbedSearchResultsRenderer;
-  const tabRows = tabs && tabs.tabs;
-  const tab = Array.isArray(tabRows) && tabRows[0] && tabRows[0].tabRenderer;
-  const tabContent = tab && tab.content;
-  const sectionList = tabContent && tabContent.sectionListRenderer;
-  const sections = sectionList && sectionList.contents;
   const tracks = [];
+  const seen = {};
 
-  if (!Array.isArray(sections)) return tracks;
-  for (let i = 0; i < sections.length; i += 1) {
-    const shelf = sections[i] && sections[i].musicShelfRenderer;
-    const rows = shelf && shelf.contents;
-    if (!Array.isArray(rows)) continue;
-    for (let j = 0; j < rows.length; j += 1) {
-      const renderer = rows[j] && rows[j].musicResponsiveListItemRenderer;
-      const track = renderer && mapSearchRenderer(renderer);
-      if (track) tracks.push(track);
+  function walk(value) {
+    if (!value || typeof value !== 'object') return;
+    if (value.musicResponsiveListItemRenderer) {
+      const track = mapSearchRenderer(value.musicResponsiveListItemRenderer);
+      if (track && !seen[track.id]) {
+        seen[track.id] = true;
+        tracks.push(track);
+      }
+    }
+    if (value.musicTwoRowItemRenderer) {
+      const renderer = value.musicTwoRowItemRenderer;
+      const id = videoIdFromRenderer(renderer);
+      if (id && !seen[id]) {
+        seen[id] = true;
+        tracks.push({
+          id: id,
+          sourceId: id,
+          title: readText(renderer.title) || 'Unknown title',
+          artist: readText(renderer.subtitle) || 'Unknown artist',
+          album: null,
+          albumId: null,
+          albumCover: bestThumbnail(renderer.thumbnail && renderer.thumbnail.musicThumbnailRenderer && renderer.thumbnail.musicThumbnailRenderer.thumbnail && renderer.thumbnail.musicThumbnailRenderer.thumbnail.thumbnails),
+          duration: 0,
+          explicit: false,
+          provider: 'YouTube Music'
+        });
+      }
+    }
+    for (const key in value) {
+      if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+      const child = value[key];
+      if (Array.isArray(child)) {
+        for (let i = 0; i < child.length; i += 1) walk(child[i]);
+      } else if (child && typeof child === 'object') {
+        walk(child);
+      }
     }
   }
+
+  walk(payload);
   return tracks;
 }
 
 function getSearchTracks(query, limit, signal) {
   const max = Math.max(1, Math.min(Number(limit) || 25, 50));
-  return requestJson(apiUrl('search'), {
-    context: { client: CLIENT },
-    query: String(query || '').trim(),
-    params: 'EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D'
-  }, signal).then(function (payload) {
-    const tracks = searchRows(payload).slice(0, max);
+  const term = String(query || '').trim();
+  if (!term) return Promise.resolve({ tracks: [], total: 0, offset: 0, limit: max, hasMore: false, nextOffset: null });
+
+  function runSearch(clientIndex) {
+    if (clientIndex >= CLIENTS.length) return Promise.resolve([]);
+    return requestJson(apiUrl('search'), {
+      context: { client: CLIENTS[clientIndex] },
+      query: term,
+      params: 'EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D'
+    }, signal).then(function (payload) {
+      const tracks = searchRows(payload);
+      if (tracks.length) return tracks;
+      return runSearch(clientIndex + 1);
+    }, function () {
+      return runSearch(clientIndex + 1);
+    });
+  }
+
+  return runSearch(0).then(function (tracks) {
+    const sliced = tracks.slice(0, max);
     return {
-      tracks: tracks,
-      total: tracks.length,
+      tracks: sliced,
+      total: sliced.length,
       offset: 0,
       limit: max,
       hasMore: false,
@@ -222,37 +277,41 @@ function getTrackStreamUrl(trackId, quality, context) {
   const effectiveQuality = getQuality(context, quality);
   const signal = context && context.signal;
 
-  return requestJson(apiUrl('player'), {
-    context: { client: CLIENT },
-    videoId: id
-  }, signal).then(function (payload) {
-    const status = payload && payload.playabilityStatus;
-    const state = status && status.status;
-    if (state !== 'OK') {
-      const reason = status && status.reason;
-      throw new Error('YouTube Music cannot play this item' + (reason ? ': ' + reason : ''));
-    }
-    const media = mediaFromPlayer(payload, effectiveQuality);
-    if (!media || !media.streamUrl) throw new Error('No directly playable format was returned');
-    const details = payload.videoDetails || {};
-    return {
-      streamUrl: media.streamUrl,
-      streamType: media.streamType,
-      mimeType: media.mimeType,
-      audioQuality: media.bitrate ? String(Math.round(media.bitrate / 1000)) + ' kbps' : 'Unknown',
-      qualityVerified: !!media.bitrate,
-      provider: 'YouTube Music',
-      track: {
-        id: id,
-        sourceId: id,
-        title: details.title || 'YouTube Music track',
-        artist: details.author || 'YouTube Music',
-        album: null,
-        duration: Number(details.lengthSeconds) || 0,
-        albumCover: null
-      }
-    };
-  });
+  function tryPlayer(clientIndex) {
+    if (clientIndex >= CLIENTS.length) return Promise.reject(new Error('No directly playable format was returned'));
+    return requestJson(apiUrl('player'), {
+      context: { client: CLIENTS[clientIndex] },
+      videoId: id
+    }, signal).then(function (payload) {
+      const status = payload && payload.playabilityStatus;
+      const state = status && status.status;
+      if (state !== 'OK') return tryPlayer(clientIndex + 1);
+      const media = mediaFromPlayer(payload, effectiveQuality);
+      if (!media || !media.streamUrl) return tryPlayer(clientIndex + 1);
+      const details = payload.videoDetails || {};
+      return {
+        streamUrl: media.streamUrl,
+        streamType: media.streamType,
+        mimeType: media.mimeType,
+        audioQuality: media.bitrate ? String(Math.round(media.bitrate / 1000)) + ' kbps' : 'Unknown',
+        qualityVerified: !!media.bitrate,
+        provider: 'YouTube Music',
+        track: {
+          id: id,
+          sourceId: id,
+          title: details.title || 'YouTube Music track',
+          artist: details.author || 'YouTube Music',
+          album: null,
+          duration: Number(details.lengthSeconds) || 0,
+          albumCover: null
+        }
+      };
+    }, function () {
+      return tryPlayer(clientIndex + 1);
+    });
+  }
+
+  return tryPlayer(0);
 }
 
 function getAlbum(albumId) {

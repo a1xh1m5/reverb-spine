@@ -10,12 +10,33 @@ const YTM_BASE = 'https://music.youtube.com';
 const YTM_API_KEY = 'AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30';
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 8000;
-const CLIENT = {
-  clientName: 'WEB_REMIX',
-  clientVersion: '1.20260304.03.00',
-  hl: 'en',
-  gl: 'US'
-};
+const CLIENTS = [
+  {
+    clientName: 'WEB_REMIX',
+    clientVersion: '1.20260304.03.00',
+    hl: 'en',
+    gl: 'US'
+  },
+  {
+    clientName: 'ANDROID',
+    clientVersion: '20.22.36',
+    androidSdkVersion: 35,
+    osName: 'Android',
+    osVersion: '15',
+    hl: 'en',
+    gl: 'US'
+  },
+  {
+    clientName: 'IOS',
+    clientVersion: '20.22.1',
+    deviceMake: 'Apple',
+    deviceModel: 'iPhone16,2',
+    osName: 'iPhone',
+    osVersion: '18.5.0.22F76',
+    hl: 'en',
+    gl: 'US'
+  }
+];
 
 const cache = new Map();
 const inflight = new Map();
@@ -74,8 +95,12 @@ function getAppleWebToken() {
     if (!response.ok) throw new Error('Apple Music page request failed');
     return response.text();
   }).then(function (html) {
-    const scriptMatch = html.match(/crossorigin\s+src="(\/assets\/index[^\"]+\.js[^\"]*)"/)
-      || html.match(/src="(\/assets\/index[^\"]+\.js[^\"]*)"/);
+    const scripts = html.match(/(?:src|crossorigin\s+src)="(\/assets\/[^\"]+\.js[^\"]*)"/g) || [];
+    let scriptMatch = null;
+    for (let i = 0; i < scripts.length; i += 1) {
+      const match = scripts[i].match(/"(\/assets\/[^\"]+\.js[^\"]*)"/);
+      if (match) { scriptMatch = match; break; }
+    }
     if (!scriptMatch || !scriptMatch[1]) throw new Error('Apple Music web script was not found');
     return fetch('https://music.apple.com' + scriptMatch[1]);
   }).then(function (response) {
@@ -134,33 +159,44 @@ function findYouTubeVideo(track) {
   if (!track || !track.title) return Promise.resolve(null);
   const query = (track.artist ? track.artist + ' - ' : '') + track.title + ' official music video';
 
-  return requestJson(apiUrl('search'), {
-    context: { client: CLIENT },
-    query: query,
-    params: 'EgWQAgiYAQqKAwjZARBYAQ%3D%3D'
-  }).then(function (payload) {
-    const root = payload && payload.contents && payload.contents.tabbedSearchResultsRenderer;
-    const tabs = root && root.tabs;
-    const tab = Array.isArray(tabs) && tabs[0] && tabs[0].tabRenderer;
-    const content = tab && tab.content && tab.content.sectionListRenderer;
-    const sections = content && content.contents;
-
-    if (!Array.isArray(sections)) return null;
-    for (let i = 0; i < sections.length; i += 1) {
-      const shelf = sections[i] && (sections[i].musicShelfRenderer || sections[i].musicCardShelfRenderer);
-      if (!shelf) continue;
-      const rows = shelf.contents || (shelf.title ? [] : []);
-      if (!Array.isArray(rows)) continue;
-
-      for (let j = 0; j < rows.length; j += 1) {
-        const renderer = rows[j].musicResponsiveListItemRenderer;
-        if (!renderer) continue;
-        const id = videoIdFromRenderer(renderer);
-        if (id) return 'https://www.youtube.com/watch?v=' + encodeURIComponent(id);
+  function search(clientIndex) {
+    if (clientIndex >= CLIENTS.length) return Promise.resolve(null);
+    return requestJson(apiUrl('search'), {
+      context: { client: CLIENTS[clientIndex] },
+      query: query,
+      params: 'EgWQAgiYAQqKAwjZARBYAQ%3D%3D'
+    }).then(function (payload) {
+      let found = null;
+      function walk(value) {
+        if (found || !value || typeof value !== 'object') return;
+        if (value.musicResponsiveListItemRenderer) {
+          const id = videoIdFromRenderer(value.musicResponsiveListItemRenderer);
+          if (id) found = 'https://www.youtube.com/watch?v=' + encodeURIComponent(id);
+        }
+        if (!found && value.musicTwoRowItemRenderer) {
+          const id = videoIdFromRenderer(value.musicTwoRowItemRenderer);
+          if (id) found = 'https://www.youtube.com/watch?v=' + encodeURIComponent(id);
+        }
+        if (found) return;
+        for (const key in value) {
+          if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+          const child = value[key];
+          if (Array.isArray(child)) {
+            for (let i = 0; i < child.length && !found; i += 1) walk(child[i]);
+          } else if (child && typeof child === 'object') {
+            walk(child);
+          }
+        }
       }
-    }
-    return null;
-  });
+      walk(payload);
+      if (found) return found;
+      return search(clientIndex + 1);
+    }, function () {
+      return search(clientIndex + 1);
+    });
+  }
+
+  return search(0);
 }
 
 function getAnimatedArtwork(rawId, country) {
