@@ -6,7 +6,7 @@
  * nsfw: false
  */
 
-const MODULE_VERSION = '0.2.0';
+const MODULE_VERSION = '0.3.0';
 const YTM_BASE = 'https://music.youtube.com';
 const YTM_API_KEY = 'AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30';
 const API_TIMEOUT_MS = 10000;
@@ -52,6 +52,9 @@ let cachedVisitorData = null;
 let cachedVisitorDataAt = 0;
 let visitorDataRequest = null;
 const lastServedSources = new Map();
+let lastAttemptedTrackId = null;
+let lastAttemptedQuality = 'HIGH';
+let lastPlaybackDiagnostic = null;
 
 function apiUrl(path) {
   return YTM_BASE + '/youtubei/v1/' + path + '?key=' + YTM_API_KEY;
@@ -270,18 +273,32 @@ function getSearchTracks(query, limit, signal) {
   });
 }
 
-function getQuality(context, requested) {
+function settingValue(context, key) {
   const settings = context && context.settings;
-  const setting = settings && settings.quality;
-  const value = setting && typeof setting === 'object' ? setting.value : setting;
-  return String(value || requested || 'HIGH').toUpperCase();
+  const setting = settings && settings[key];
+  return setting && typeof setting === 'object' ? setting.value : setting;
+}
+
+function getQuality(context, requested) {
+  return String(settingValue(context, 'quality') || requested || 'HIGH').toUpperCase();
+}
+
+function diagnosticsEnabled(context) {
+  const value = settingValue(context, 'diagnosticMode');
+  return value === true || String(value).toLowerCase() === 'true';
+}
+
+function addDiagnosticEvent(report, text) {
+  if (!report || !report.detailed || !text) return;
+  if (report.events.length >= 16) report.events.shift();
+  report.events.push(String(text));
 }
 
 function playerRequestUrl(host) {
   return host + '/youtubei/v1/player?prettyPrint=false&key=' + YTM_API_KEY;
 }
 
-function fetchPlayerData(trackId, clientIndex, signal) {
+function fetchPlayerData(trackId, clientIndex, signal, report) {
   return getVisitorData().then(function (visitorData) {
     const client = Object.assign({}, PLAYER_CLIENTS[clientIndex]);
     if (visitorData) client.visitorData = visitorData;
@@ -292,6 +309,8 @@ function fetchPlayerData(trackId, clientIndex, signal) {
       if (hostIndex >= PLAYER_HOSTS.length) {
         return Promise.reject(lastError || new Error('Player request failed on both YouTube hosts'));
       }
+      const hostLabel = PLAYER_HOSTS[hostIndex].indexOf('music.youtube.com') !== -1 ? 'YT Music' : 'YouTube';
+      addDiagnosticEvent(report, client.clientName + ' request: ' + hostLabel);
       return requestJson(playerRequestUrl(PLAYER_HOSTS[hostIndex]), {
         context: { client: client },
         videoId: trackId,
@@ -299,10 +318,18 @@ function fetchPlayerData(trackId, clientIndex, signal) {
         racyCheckOk: true
       }, signal, PLAYER_USER_AGENTS[clientIndex], PLAYER_TIMEOUT_MS).then(function (payload) {
         rememberVisitorData(payload);
+        const status = payload && payload.playabilityStatus;
+        if (status) {
+          const detail = status.reason || status.status || 'unknown';
+          report.playerResponses.push(client.clientName + '/' + hostLabel + ': ' + String(detail).slice(0, 180));
+          addDiagnosticEvent(report, client.clientName + '/' + hostLabel + ' playability: ' + detail);
+        }
         return payload;
       }, function (error) {
         if (signal && signal.aborted) throw new Error('Playback request was cancelled');
         lastError = error;
+        report.playerResponses.push(client.clientName + '/' + hostLabel + ' request error: ' + String(error && error.message || error).slice(0, 180));
+        addDiagnosticEvent(report, client.clientName + '/' + hostLabel + ' request error: ' + (error && error.message || error));
         return requestHost(hostIndex + 1);
       });
     }
@@ -416,6 +443,13 @@ function probeOffset(size) {
   return Math.max(0, size - 2);
 }
 
+function probeHttpResponse(response) {
+  const status = Number(response && response.status) || 0;
+  if (status === 200 || status === 206) return { verdict: 'ok', detail: 'HTTP ' + status };
+  if (status === 401 || status === 403 || status === 404 || status === 410) return { verdict: 'bad', detail: 'HTTP ' + status };
+  return { verdict: 'unknown', detail: status ? 'HTTP ' + status : 'No HTTP status' };
+}
+
 function probeFile(media, signal) {
   const offset = probeOffset(media.size);
   return timedFetch(media.url, {
@@ -430,14 +464,10 @@ function probeFile(media, signal) {
         return timedFetch(media.url, {
           method: 'GET',
           headers: { Range: 'bytes=' + retryOffset + '-' + (retryOffset + 1) }
-        }, PROBE_TIMEOUT_MS, signal).then(function (retry) {
-          return retry.status === 200 || retry.status === 206 ? 'ok' : retry.status === 401 || retry.status === 403 || retry.status === 404 || retry.status === 410 ? 'bad' : 'unknown';
-        });
+        }, PROBE_TIMEOUT_MS, signal).then(probeHttpResponse);
       }
     }
-    if (response.status === 200 || response.status === 206) return 'ok';
-    if (response.status === 401 || response.status === 403 || response.status === 404 || response.status === 410) return 'bad';
-    return 'unknown';
+    return probeHttpResponse(response);
   });
 }
 
@@ -450,22 +480,26 @@ function absoluteMediaUrl(base, path) {
 
 function probePlaylist(url, signal) {
   return timedFetch(url, {}, PROBE_TIMEOUT_MS, signal).then(function (response) {
-    if (!response.ok) return response.status === 401 || response.status === 403 || response.status === 404 || response.status === 410 ? 'bad' : 'unknown';
+    const manifestProbe = probeHttpResponse(response);
+    if (manifestProbe.verdict !== 'ok') return manifestProbe;
     return response.text().then(function (text) {
       const body = String(text || '').trim();
-      if (body.indexOf('#EXTM3U') !== 0) return 'bad';
-      if (body.indexOf('#EXTINF') !== -1) return 'ok';
+      if (body.indexOf('#EXTM3U') !== 0) return { verdict: 'bad', detail: 'HTTP ' + response.status + ', invalid HLS playlist' };
+      if (body.indexOf('#EXTINF') !== -1) return { verdict: 'ok', detail: 'HTTP ' + response.status + ', media playlist' };
       const lines = body.split(/\r?\n/);
       let variant = '';
       for (let i = 0; i < lines.length; i += 1) {
         const line = lines[i].trim();
         if (line && line.charAt(0) !== '#') { variant = line; break; }
       }
-      if (!variant) return 'bad';
+      if (!variant) return { verdict: 'bad', detail: 'HLS master playlist has no variant' };
       return timedFetch(absoluteMediaUrl(url, variant), {}, PROBE_TIMEOUT_MS, signal).then(function (variantResponse) {
-        if (!variantResponse.ok) return variantResponse.status === 401 || variantResponse.status === 403 || variantResponse.status === 404 || variantResponse.status === 410 ? 'bad' : 'unknown';
+        const variantProbe = probeHttpResponse(variantResponse);
+        if (variantProbe.verdict !== 'ok') return variantProbe;
         return variantResponse.text().then(function (variantText) {
-          return String(variantText || '').indexOf('#EXTINF') !== -1 ? 'ok' : 'bad';
+          return String(variantText || '').indexOf('#EXTINF') !== -1
+            ? { verdict: 'ok', detail: 'HTTP ' + response.status + '/' + variantResponse.status + ', HLS variant valid' }
+            : { verdict: 'bad', detail: 'HLS variant has no media segments' };
         });
       });
     });
@@ -474,7 +508,9 @@ function probePlaylist(url, signal) {
 
 function checkCandidate(media, signal) {
   const check = media.isHls ? probePlaylist(media.url, signal) : probeFile(media, signal);
-  return check.catch(function () { return 'unknown'; });
+  return check.catch(function (error) {
+    return { verdict: 'unknown', detail: String(error && error.message || error || 'Network/probe error').slice(0, 120) };
+  });
 }
 
 function getTrackStreamUrl(trackId, quality, context) {
@@ -486,26 +522,48 @@ function getTrackStreamUrl(trackId, quality, context) {
   const recent = lastServedSources.get(cacheKey);
   const avoidSource = recent && Date.now() - recent.at < 2 * 60 * 1000 ? recent.source : null;
   const failures = [];
+  const report = {
+    checkedAt: new Date().toISOString(),
+    trackId: id,
+    quality: effectiveQuality,
+    detailed: diagnosticsEnabled(context),
+    stage: 'player lookup',
+    outcome: 'running',
+    error: null,
+    playerResponses: [],
+    candidates: [],
+    events: []
+  };
+  lastAttemptedTrackId = id;
+  lastAttemptedQuality = effectiveQuality;
   let unverified = null;
 
   function resolveAttempt(attempt) {
     if (signal && signal.aborted) return Promise.reject(new Error('Playback request was cancelled'));
+    unverified = null;
     if (attempt > 0) resetVisitorData();
+    report.stage = 'player lookup';
     return Promise.all(PLAYER_CLIENTS.map(function (client, clientIndex) {
-      return fetchPlayerData(id, clientIndex, signal).then(function (payload) {
+      return fetchPlayerData(id, clientIndex, signal, report).then(function (payload) {
         const status = payload && payload.playabilityStatus;
         if (!status || status.status !== 'OK') {
-          failures.push(client.clientName + ': ' + (status && status.reason || status && status.status || 'no player status'));
+          const reason = client.clientName + ': ' + (status && status.reason || status && status.status || 'no player status');
+          failures.push(reason);
+          report.playerResponses.push(reason);
           return null;
         }
         return payload;
       }, function (error) {
-        failures.push(client.clientName + ': ' + (error && error.message || 'player request failed'));
+        const reason = client.clientName + ': ' + (error && error.message || 'player request failed');
+        failures.push(reason);
+        report.playerResponses.push(reason);
         return null;
       });
     })).then(function (payloads) {
       if (signal && signal.aborted) throw new Error('Playback request was cancelled');
+      report.stage = 'candidate discovery';
       const candidates = buildCandidates(payloads, effectiveQuality);
+      addDiagnosticEvent(report, 'Found ' + candidates.length + ' direct candidate(s)');
       if (avoidSource && candidates.length > 1) {
         candidates.sort(function (a, b) {
           if (a.source === avoidSource) return 1;
@@ -514,19 +572,23 @@ function getTrackStreamUrl(trackId, quality, context) {
         });
       }
       if (!candidates.length) {
+        report.stage = 'candidate discovery';
         if (attempt === 0) return resolveAttempt(1);
         throw new Error('YouTube returned no HLS, progressive MP4, or direct MP4 audio candidates. ' + failures.join('; '));
       }
+      report.stage = 'media URL probe';
       return Promise.all(candidates.map(function (candidate) {
-        return checkCandidate(candidate, signal).then(function (verdict) {
-          return { media: candidate, verdict: verdict };
+        return checkCandidate(candidate, signal).then(function (probe) {
+          report.candidates.push({ source: candidate.source, mimeType: candidate.mimeType, status: probe.verdict, detail: probe.detail });
+          addDiagnosticEvent(report, candidate.source + ' probe: ' + probe.verdict + ' (' + probe.detail + ')');
+          return { media: candidate, probe: probe };
         });
       })).then(function (results) {
         if (signal && signal.aborted) throw new Error('Playback request was cancelled');
         for (let i = 0; i < results.length; i += 1) {
-          if (results[i].verdict === 'ok') return results[i].media;
-          failures.push(results[i].media.source + ': ' + results[i].verdict);
-          if (results[i].verdict === 'unknown' && !unverified) unverified = results[i].media;
+          if (results[i].probe.verdict === 'ok') return results[i].media;
+          failures.push(results[i].media.source + ': ' + results[i].probe.verdict + ' (' + results[i].probe.detail + ')');
+          if (results[i].probe.verdict === 'unknown' && !unverified) unverified = results[i].media;
         }
         if (attempt === 0) return resolveAttempt(1);
         if (unverified) return unverified;
@@ -537,6 +599,13 @@ function getTrackStreamUrl(trackId, quality, context) {
 
   return resolveAttempt(0).then(function (media) {
     lastServedSources.set(cacheKey, { source: media.source, at: Date.now() });
+    report.stage = 'resolved';
+    report.outcome = 'success';
+    report.selectedSource = media.source;
+    report.mimeType = media.mimeType;
+    report.probeStatus = unverified && unverified.source === media.source ? 'unverified' : 'verified';
+    report.audioQuality = media.bitrate ? String(Math.round(media.bitrate / 1000)) + ' kbps' : 'Unknown';
+    lastPlaybackDiagnostic = report;
     const payload = media.payload || null;
     const details = payload && payload.videoDetails || {};
     return {
@@ -556,7 +625,61 @@ function getTrackStreamUrl(trackId, quality, context) {
         albumCover: null
       }
     };
+  }, function (error) {
+    report.outcome = 'failed';
+    report.error = String(error && error.message || error || 'Unknown playback error').slice(0, 500);
+    lastPlaybackDiagnostic = report;
+    throw error;
   });
+}
+
+function identifyError(payload, context) {
+  if (!lastAttemptedTrackId) {
+    return Promise.resolve({
+      message: 'Identify Error\nResult: No playback attempt recorded in this module session. Try playing a YouTube Music result once, then press this button again.'
+    });
+  }
+
+  const trackId = lastAttemptedTrackId;
+  const quality = lastAttemptedQuality;
+  return getTrackStreamUrl(trackId, quality, context).then(function () {
+    return formatDiagnosticMessage(lastPlaybackDiagnostic);
+  }, function () {
+    return formatDiagnosticMessage(lastPlaybackDiagnostic);
+  });
+}
+
+function formatDiagnosticMessage(report) {
+  if (!report) return { message: 'Identify Error\nResult: No diagnostic report was produced.' };
+  const lines = [
+    'Identify Error',
+    'Track ID: ' + report.trackId,
+    'Quality: ' + report.quality,
+    'Stage: ' + report.stage,
+    'Result: ' + report.outcome
+  ];
+  if (report.selectedSource) lines.push('Selected source: ' + report.selectedSource);
+  if (report.probeStatus) lines.push('URL probe: ' + report.probeStatus);
+  if (report.mimeType) lines.push('Format: ' + report.mimeType);
+  if (report.audioQuality) lines.push('Audio quality: ' + report.audioQuality);
+  if (report.error) lines.push('Error: ' + report.error);
+  if (report.playerResponses && report.playerResponses.length) {
+    lines.push('Player responses: ' + report.playerResponses.slice(-4).join(' | '));
+  }
+  if (report.candidates && report.candidates.length) {
+    lines.push('Media probes: ' + report.candidates.slice(-8).map(function (item) {
+      return item.source + '=' + item.status + (item.detail ? ' (' + item.detail + ')' : '');
+    }).join(', '));
+  }
+  if (report.detailed && report.events && report.events.length) {
+    lines.push('Details: ' + report.events.join(' | '));
+  } else {
+    lines.push('Details: turn on Diagnostic Mode for request/probe steps.');
+  }
+  if (report.outcome === 'success') {
+    lines.push('Note: The module resolved a reachable URL; if playback still fails, the remaining cause may be native player/codec handling, which 8SPINE does not pass back to this module.');
+  }
+  return { message: lines.join('\n') };
 }
 
 function getAlbum(albumId) {
@@ -629,11 +752,24 @@ return {
         { label: 'High', value: 'HIGH' }
       ],
       defaultValue: 'HIGH'
+    },
+    diagnosticMode: {
+      type: 'toggle',
+      label: 'Diagnostic Mode',
+      description: 'Include player request and media probe steps in Identify Error results.',
+      defaultValue: false
+    },
+    identifyError: {
+      type: 'button',
+      label: 'Identify Error',
+      description: 'Rechecks the last attempted track and reports the failing playback stage.',
+      action: 'identifyError'
     }
   },
   searchTracks: function (query, limit, context) {
     return getSearchTracks(query, limit, context && context.signal);
   },
   getTrackStreamUrl: getTrackStreamUrl,
-  getAlbum: getAlbum
+  getAlbum: getAlbum,
+  identifyError: identifyError
 };
