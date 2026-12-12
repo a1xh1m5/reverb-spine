@@ -1,0 +1,310 @@
+/* @8spine-meta
+ * type: ARTWORK
+ * category: artworks
+ * featured: false
+ * trusted: false
+ * nsfw: false
+ */
+
+const TIDAL_API_BASE = 'https://tidal.alx12.dpdns.org';
+const CACHE_TTL_MS = 5 * 60 * 1000;
+const TOKEN_TTL_MS = 30 * 60 * 1000;
+
+let appleWebToken = null;
+let appleTokenFetchedAt = 0;
+const artworkCache = new Map();
+
+function normalizeAppleId(rawId) {
+  if (rawId === null || rawId === undefined) return null;
+  const value = String(rawId).trim();
+  if (!value) return null;
+  return value.toLowerCase().indexOf('apple:') === 0 ? value.slice(6) : value;
+}
+
+function appleRegion(country) {
+  const value = String(country || 'us').trim();
+  return /^[a-z]{2}$/i.test(value) ? value.toLowerCase() : 'us';
+}
+
+function asHttpsUrl(value, depth) {
+  if (depth > 4 || value === null || value === undefined) return null;
+
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (!text) return null;
+    try {
+      const parsed = new URL(text);
+      return parsed.protocol === 'https:' ? parsed.href : null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const found = asHttpsUrl(value[i], depth + 1);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  if (typeof value !== 'object') return null;
+  const keys = ['video', 'videoUrl', 'url', 'src', 'href', 'uri', 'file', 'mp4', 'hls', 'tall', 'square', 'sources', 'files'];
+  for (let i = 0; i < keys.length; i += 1) {
+    const found = asHttpsUrl(value[keys[i]], depth + 1);
+    if (found) return found;
+  }
+  return null;
+}
+
+function cachedLookup(key, resolver) {
+  const now = Date.now();
+  const saved = artworkCache.get(key);
+  if (saved && now - saved.at < CACHE_TTL_MS) {
+    return Promise.resolve(saved.value);
+  }
+
+  return resolver()
+    .then(value => {
+      artworkCache.set(key, { value: value || null, at: Date.now() });
+      return value || null;
+    })
+    .catch(error => {
+      console.error('Animated artwork lookup failed:', error);
+      artworkCache.set(key, { value: null, at: Date.now() });
+      return null;
+    });
+}
+
+async function getAppleWebToken(forceRefresh) {
+  if (!forceRefresh && appleWebToken && Date.now() - appleTokenFetchedAt < TOKEN_TTL_MS) {
+    return appleWebToken;
+  }
+
+  const pageResponse = await fetch('https://music.apple.com/us/browse');
+  if (!pageResponse.ok) throw new Error('Apple Music page request failed');
+  const pageHtml = await pageResponse.text();
+  const scriptMatch = pageHtml.match(/crossorigin\s+src="(\/assets\/index[^\"]+\.js[^\"]*)"/)
+    || pageHtml.match(/src="(\/assets\/index[^\"]+\.js[^\"]*)"/);
+  if (!scriptMatch || !scriptMatch[1]) throw new Error('Apple Music web script was not found');
+
+  const scriptResponse = await fetch('https://music.apple.com' + scriptMatch[1]);
+  if (!scriptResponse.ok) throw new Error('Apple Music web script request failed');
+  const scriptText = await scriptResponse.text();
+  const tokenMatch = scriptText.match(/(eyJ(?:hbGc|0eXAi)[^\"]+)"/);
+  if (!tokenMatch || !tokenMatch[1]) throw new Error('Apple Music web token was not found');
+
+  appleWebToken = tokenMatch[1];
+  appleTokenFetchedAt = Date.now();
+  return appleWebToken;
+}
+
+async function appleApiJson(url) {
+  let token = await getAppleWebToken(false);
+  let response = await fetch(url, {
+    headers: {
+      Authorization: 'Bearer ' + token,
+      Origin: 'https://music.apple.com'
+    }
+  });
+
+  if (response.status === 401) {
+    token = await getAppleWebToken(true);
+    response = await fetch(url, {
+      headers: {
+        Authorization: 'Bearer ' + token,
+        Origin: 'https://music.apple.com'
+      }
+    });
+  }
+
+  if (!response.ok) return null;
+  return response.json();
+}
+
+function appleVideoFromEditorial(editorialVideo, artworkType, artistArtwork) {
+  if (!editorialVideo) return null;
+
+  let choice = null;
+  if (artistArtwork) {
+    if (artworkType === 'square') {
+      choice = editorialVideo.motionArtistSquare1x1
+        || editorialVideo.motionSquareVideo1x1
+        || editorialVideo.motionArtistFullscreen16x9;
+    } else {
+      choice = editorialVideo.motionArtistFullscreen16x9
+        || editorialVideo.motionArtistSquare1x1;
+    }
+  } else if (artworkType === 'square') {
+    choice = editorialVideo.motionDetailSquare
+      || editorialVideo.motionSquareVideo1x1
+      || editorialVideo.motionDetailTall
+      || editorialVideo.motionArtistFullscreen16x9;
+  } else {
+    choice = editorialVideo.motionDetailTall
+      || editorialVideo.motionArtistFullscreen16x9
+      || editorialVideo.motionDetailSquare;
+  }
+
+  return asHttpsUrl(choice && choice.video ? choice.video : choice, 0);
+}
+
+function trackIsrcs(rows) {
+  if (!Array.isArray(rows)) return [];
+  const values = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    const attributes = rows[i] && rows[i].attributes;
+    const isrc = attributes && attributes.isrc;
+    if (typeof isrc === 'string' && isrc.trim()) {
+      const normalized = isrc.trim().replace(/[\s-]/g, '').toUpperCase();
+      if (values.indexOf(normalized) === -1) values.push(normalized);
+    }
+  }
+  return values;
+}
+
+async function getAppleAlbumInfo(albumId, country, artworkType) {
+  const region = appleRegion(country);
+  const base = 'https://amp-api.music.apple.com/v1/catalog/'
+    + encodeURIComponent(region) + '/albums/' + encodeURIComponent(albumId);
+  const albumPayload = await appleApiJson(base + '?extend=editorialVideo');
+  const album = albumPayload && Array.isArray(albumPayload.data) ? albumPayload.data[0] : null;
+  const attributes = album && album.attributes;
+  const appleVideo = appleVideoFromEditorial(
+    attributes && attributes.editorialVideo,
+    artworkType,
+    false
+  );
+  if (appleVideo) return { videoUrl: appleVideo, isrcs: [] };
+
+  const includedTracks = album && album.relationships && album.relationships.tracks
+    ? album.relationships.tracks.data
+    : null;
+  let isrcs = trackIsrcs(includedTracks);
+
+  if (isrcs.length === 0) {
+    const tracksPayload = await appleApiJson(base + '/tracks?limit=5');
+    isrcs = trackIsrcs(tracksPayload && tracksPayload.data);
+  }
+
+  return { videoUrl: null, isrcs: isrcs.slice(0, 3) };
+}
+
+function tidalVideoUrl(videoCover) {
+  const directUrl = asHttpsUrl(videoCover, 0);
+  if (directUrl) return directUrl;
+  if (typeof videoCover !== 'string') return null;
+
+  const parts = videoCover.trim().split('-');
+  if (parts.length !== 5) return null;
+  for (let i = 0; i < parts.length; i += 1) {
+    if (!/^[0-9a-f]+$/i.test(parts[i])) return null;
+  }
+
+  return 'https://resources.tidal.com/videos/'
+    + parts.join('/') + '/1280x1280.mp4';
+}
+
+function tidalVideoCover(payload) {
+  let root = payload;
+  for (let i = 0; i < 3 && root && root.data; i += 1) {
+    root = root.data;
+  }
+  if (!root || typeof root !== 'object') return null;
+  return tidalVideoUrl((root.album && root.album.videoCover) || root.videoCover);
+}
+
+async function tidalTrackInfo(trackId) {
+  const response = await fetch(TIDAL_API_BASE + '/info/?id=' + encodeURIComponent(trackId), {
+    headers: { Accept: 'application/json' }
+  });
+  if (!response.ok) return null;
+  return response.json();
+}
+
+async function tidalArtworkForIsrc(isrc) {
+  const resolverUrl = 'https://isrc.xander12.workers.dev/resolve/'
+    + encodeURIComponent(isrc);
+  const resolverResponse = await fetch(resolverUrl, {
+    headers: { Accept: 'application/json' }
+  });
+  if (!resolverResponse.ok) return null;
+
+  const resolverPayload = await resolverResponse.json();
+  const tidal = resolverPayload && resolverPayload.tidal;
+  const matches = tidal && Array.isArray(tidal.matches) ? tidal.matches : [];
+  const maxMatches = Math.min(matches.length, 3);
+
+  for (let i = 0; i < maxMatches; i += 1) {
+    const trackId = matches[i] && matches[i].id;
+    if (trackId === null || trackId === undefined) continue;
+
+    const infoPayload = await tidalTrackInfo(trackId);
+    const videoUrl = tidalVideoCover(infoPayload);
+    if (videoUrl) return videoUrl;
+  }
+  return null;
+}
+
+async function getAppleAlbumArtwork(albumId, country, artworkType) {
+  const albumInfo = await getAppleAlbumInfo(albumId, country, artworkType);
+  if (albumInfo.videoUrl) return albumInfo.videoUrl;
+
+  for (let i = 0; i < albumInfo.isrcs.length; i += 1) {
+    try {
+      const tidalUrl = await tidalArtworkForIsrc(albumInfo.isrcs[i]);
+      if (tidalUrl) return tidalUrl;
+    } catch (error) {
+      console.error('TIDAL artwork lookup failed:', error);
+    }
+  }
+  return null;
+}
+
+async function getAppleArtistArtwork(artistId, country, artworkType) {
+  const region = appleRegion(country);
+  const url = 'https://amp-api.music.apple.com/v1/catalog/'
+    + encodeURIComponent(region) + '/artists/' + encodeURIComponent(artistId)
+    + '?extend=editorialVideo';
+  const payload = await appleApiJson(url);
+  const item = payload && Array.isArray(payload.data) ? payload.data[0] : null;
+  const attributes = item && item.attributes;
+  return appleVideoFromEditorial(
+    attributes && attributes.editorialVideo,
+    artworkType,
+    true
+  );
+}
+
+function getArtwork(rawId, country, artworkType, artistArtwork) {
+  const albumId = normalizeAppleId(rawId);
+  if (!albumId) return Promise.resolve(null);
+
+  const displayType = artworkType === 'square' ? 'square' : 'tall';
+  const cacheKey = (artistArtwork ? 'artist:' : 'album:')
+    + albumId + ':' + displayType + ':' + appleRegion(country);
+
+  return cachedLookup(cacheKey, function () {
+    if (artistArtwork) {
+      return getAppleArtistArtwork(albumId, country, displayType);
+    }
+    return getAppleAlbumArtwork(albumId, country, displayType);
+  });
+}
+
+return {
+  id: 'fluid',
+  name: 'fluid',
+  author: 'Your Name',
+  version: '1.0.0',
+  description: 'Apple Music editorial motion art with TIDAL videoCover fallback matched by ISRC.',
+  type: 'ARTWORK',
+
+  getAnimatedArtwork: function (albumId, country, type) {
+    return getArtwork(albumId, country, type, false);
+  },
+
+  getAnimatedArtistArtwork: function (artistId, country, type) {
+    return getArtwork(artistId, country, type, true);
+  }
+};
