@@ -12,7 +12,10 @@ const TOKEN_TTL_MS = 30 * 60 * 1000;
 
 let appleWebToken = null;
 let appleTokenFetchedAt = 0;
+let appleTokenPromise = null;
+const APPLE_TOKEN_STORAGE_KEY = 'fluid_apple_music_web_token';
 const artworkCache = new Map();
+const artworkPromises = new Map();
 
 function normalizeAppleId(rawId) {
   if (rawId === null || rawId === undefined) return null;
@@ -63,40 +66,81 @@ function cachedLookup(key, resolver) {
   if (saved && now - saved.at < CACHE_TTL_MS) {
     return Promise.resolve(saved.value);
   }
+  if (artworkPromises.has(key)) return artworkPromises.get(key);
 
-  return resolver()
-    .then(value => {
+  const pending = (async function () {
+    try {
+      const value = await Promise.resolve().then(resolver);
       artworkCache.set(key, { value: value || null, at: Date.now() });
       return value || null;
-    })
-    .catch(error => {
+    } catch (error) {
       console.error('Animated artwork lookup failed:', error);
       artworkCache.set(key, { value: null, at: Date.now() });
       return null;
-    });
+    } finally {
+      artworkPromises.delete(key);
+    }
+  })();
+  artworkPromises.set(key, pending);
+  return pending;
 }
 
 async function getAppleWebToken(forceRefresh) {
   if (!forceRefresh && appleWebToken && Date.now() - appleTokenFetchedAt < TOKEN_TTL_MS) {
     return appleWebToken;
   }
+  if (appleTokenPromise) return appleTokenPromise;
 
-  const pageResponse = await fetch('https://music.apple.com/us/browse');
-  if (!pageResponse.ok) throw new Error('Apple Music page request failed');
-  const pageHtml = await pageResponse.text();
-  const scriptMatch = pageHtml.match(/crossorigin\s+src="(\/assets\/index[^\"]+\.js[^\"]*)"/)
-    || pageHtml.match(/src="(\/assets\/index[^\"]+\.js[^\"]*)"/);
-  if (!scriptMatch || !scriptMatch[1]) throw new Error('Apple Music web script was not found');
+  appleTokenPromise = (async function () {
+    if (forceRefresh) {
+      appleWebToken = null;
+      appleTokenFetchedAt = 0;
+      try {
+        await AsyncStorage.removeItem(APPLE_TOKEN_STORAGE_KEY);
+      } catch (error) {
+        // Persistent storage is optional in the artwork runtime.
+      }
+    } else {
+      try {
+        const storedToken = await AsyncStorage.getItem(APPLE_TOKEN_STORAGE_KEY);
+        if (storedToken) {
+          appleWebToken = storedToken;
+          appleTokenFetchedAt = Date.now();
+          return appleWebToken;
+        }
+      } catch (error) {
+        // Fall back to fetching a fresh token if persistent storage is unavailable.
+      }
+    }
 
-  const scriptResponse = await fetch('https://music.apple.com' + scriptMatch[1]);
-  if (!scriptResponse.ok) throw new Error('Apple Music web script request failed');
-  const scriptText = await scriptResponse.text();
-  const tokenMatch = scriptText.match(/(eyJ(?:hbGc|0eXAi)[^\"]+)"/);
-  if (!tokenMatch || !tokenMatch[1]) throw new Error('Apple Music web token was not found');
+    const pageResponse = await fetch('https://music.apple.com/us/browse');
+    if (!pageResponse.ok) throw new Error('Apple Music page request failed');
+    const pageHtml = await pageResponse.text();
+    const scriptMatch = pageHtml.match(/crossorigin\s+src="(\/assets\/index[^\"]+\.js[^\"]*)"/)
+      || pageHtml.match(/src="(\/assets\/index[^\"]+\.js[^\"]*)"/);
+    if (!scriptMatch || !scriptMatch[1]) throw new Error('Apple Music web script was not found');
 
-  appleWebToken = tokenMatch[1];
-  appleTokenFetchedAt = Date.now();
-  return appleWebToken;
+    const scriptResponse = await fetch('https://music.apple.com' + scriptMatch[1]);
+    if (!scriptResponse.ok) throw new Error('Apple Music web script request failed');
+    const scriptText = await scriptResponse.text();
+    const tokenMatch = scriptText.match(/(eyJ(?:hbGc|0eXAi)[^\"]+)"/);
+    if (!tokenMatch || !tokenMatch[1]) throw new Error('Apple Music web token was not found');
+
+    appleWebToken = tokenMatch[1];
+    appleTokenFetchedAt = Date.now();
+    try {
+      await AsyncStorage.setItem(APPLE_TOKEN_STORAGE_KEY, appleWebToken);
+    } catch (error) {
+      // The in-memory token remains usable for this app session.
+    }
+    return appleWebToken;
+  })();
+
+  try {
+    return await appleTokenPromise;
+  } finally {
+    appleTokenPromise = null;
+  }
 }
 
 async function appleApiJson(url) {
@@ -122,29 +166,12 @@ async function appleApiJson(url) {
   return response.json();
 }
 
-function appleVideoFromEditorial(editorialVideo, artworkType, artistArtwork) {
+function appleVideoFromEditorial(editorialVideo, artistArtwork) {
   if (!editorialVideo) return null;
 
-  let choice = null;
-  if (artistArtwork) {
-    if (artworkType === 'square') {
-      choice = editorialVideo.motionArtistSquare1x1
-        || editorialVideo.motionSquareVideo1x1
-        || editorialVideo.motionArtistFullscreen16x9;
-    } else {
-      choice = editorialVideo.motionArtistFullscreen16x9
-        || editorialVideo.motionArtistSquare1x1;
-    }
-  } else if (artworkType === 'square') {
-    choice = editorialVideo.motionDetailSquare
-      || editorialVideo.motionSquareVideo1x1
-      || editorialVideo.motionDetailTall
-      || editorialVideo.motionArtistFullscreen16x9;
-  } else {
-    choice = editorialVideo.motionDetailTall
-      || editorialVideo.motionArtistFullscreen16x9
-      || editorialVideo.motionDetailSquare;
-  }
+  const choice = artistArtwork
+    ? editorialVideo.motionArtistSquare1x1 || editorialVideo.motionSquareVideo1x1
+    : editorialVideo.motionDetailSquare || editorialVideo.motionSquareVideo1x1;
 
   return asHttpsUrl(choice && choice.video ? choice.video : choice, 0);
 }
@@ -163,16 +190,20 @@ function trackIsrcs(rows) {
   return values;
 }
 
-async function getAppleAlbumInfo(albumId, country, artworkType) {
+async function getAppleAlbumInfo(albumId, country) {
   const region = appleRegion(country);
   const base = 'https://amp-api.music.apple.com/v1/catalog/'
     + encodeURIComponent(region) + '/albums/' + encodeURIComponent(albumId);
+  const tracksPromise = appleApiJson(base + '/tracks?limit=5')
+    .catch(error => {
+      console.error('Apple Music track lookup failed:', error);
+      return null;
+    });
   const albumPayload = await appleApiJson(base + '?extend=editorialVideo');
   const album = albumPayload && Array.isArray(albumPayload.data) ? albumPayload.data[0] : null;
   const attributes = album && album.attributes;
   const appleVideo = appleVideoFromEditorial(
     attributes && attributes.editorialVideo,
-    artworkType,
     false
   );
   if (appleVideo) return { videoUrl: appleVideo, isrcs: [] };
@@ -183,7 +214,7 @@ async function getAppleAlbumInfo(albumId, country, artworkType) {
   let isrcs = trackIsrcs(includedTracks);
 
   if (isrcs.length === 0) {
-    const tracksPayload = await appleApiJson(base + '/tracks?limit=5');
+    const tracksPayload = await tracksPromise;
     isrcs = trackIsrcs(tracksPayload && tracksPayload.data);
   }
 
@@ -222,46 +253,70 @@ async function tidalTrackInfo(trackId) {
   return response.json();
 }
 
-async function tidalArtworkForIsrc(isrc) {
+async function tidalTrackIdsForIsrc(isrc) {
   const resolverUrl = 'https://isrc.xander12.workers.dev/resolve/'
     + encodeURIComponent(isrc);
   const resolverResponse = await fetch(resolverUrl, {
     headers: { Accept: 'application/json' }
   });
-  if (!resolverResponse.ok) return null;
+  if (!resolverResponse.ok) return [];
 
   const resolverPayload = await resolverResponse.json();
   const tidal = resolverPayload && resolverPayload.tidal;
   const matches = tidal && Array.isArray(tidal.matches) ? tidal.matches : [];
-  const maxMatches = Math.min(matches.length, 3);
+  const ids = [];
 
-  for (let i = 0; i < maxMatches; i += 1) {
+  for (let i = 0; i < matches.length && ids.length < 3; i += 1) {
     const trackId = matches[i] && matches[i].id;
-    if (trackId === null || trackId === undefined) continue;
-
-    const infoPayload = await tidalTrackInfo(trackId);
-    const videoUrl = tidalVideoCover(infoPayload);
-    if (videoUrl) return videoUrl;
+    if (trackId !== null && trackId !== undefined && ids.indexOf(String(trackId)) === -1) {
+      ids.push(String(trackId));
+    }
   }
-  return null;
+  return ids;
 }
 
-async function getAppleAlbumArtwork(albumId, country, artworkType) {
-  const albumInfo = await getAppleAlbumInfo(albumId, country, artworkType);
-  if (albumInfo.videoUrl) return albumInfo.videoUrl;
+async function tidalArtworkForIsrcs(isrcs) {
+  const matchLists = await Promise.all(isrcs.map(isrc =>
+    tidalTrackIdsForIsrc(isrc).catch(error => {
+      console.error('TIDAL ISRC resolution failed:', error);
+      return [];
+    })
+  ));
+  const candidates = [];
 
-  for (let i = 0; i < albumInfo.isrcs.length; i += 1) {
-    try {
-      const tidalUrl = await tidalArtworkForIsrc(albumInfo.isrcs[i]);
-      if (tidalUrl) return tidalUrl;
-    } catch (error) {
-      console.error('TIDAL artwork lookup failed:', error);
+  for (let rank = 0; rank < 3; rank += 1) {
+    for (let i = 0; i < matchLists.length; i += 1) {
+      const trackId = matchLists[i][rank];
+      if (trackId && candidates.indexOf(trackId) === -1) candidates.push(trackId);
+    }
+  }
+
+  for (let start = 0; start < candidates.length; start += 3) {
+    const batch = candidates.slice(start, start + 3);
+    const videoUrls = await Promise.all(batch.map(async trackId => {
+      try {
+        const infoPayload = await tidalTrackInfo(trackId);
+        return tidalVideoCover(infoPayload);
+      } catch (error) {
+        console.error('TIDAL artwork lookup failed:', error);
+        return null;
+      }
+    }));
+
+    for (let i = 0; i < videoUrls.length; i += 1) {
+      if (videoUrls[i]) return videoUrls[i];
     }
   }
   return null;
 }
 
-async function getAppleArtistArtwork(artistId, country, artworkType) {
+async function getAppleAlbumArtwork(albumId, country) {
+  const albumInfo = await getAppleAlbumInfo(albumId, country);
+  if (albumInfo.videoUrl) return albumInfo.videoUrl;
+  return tidalArtworkForIsrcs(albumInfo.isrcs);
+}
+
+async function getAppleArtistArtwork(artistId, country) {
   const region = appleRegion(country);
   const url = 'https://amp-api.music.apple.com/v1/catalog/'
     + encodeURIComponent(region) + '/artists/' + encodeURIComponent(artistId)
@@ -271,40 +326,38 @@ async function getAppleArtistArtwork(artistId, country, artworkType) {
   const attributes = item && item.attributes;
   return appleVideoFromEditorial(
     attributes && attributes.editorialVideo,
-    artworkType,
     true
   );
 }
 
-function getArtwork(rawId, country, artworkType, artistArtwork) {
+function getArtwork(rawId, country, artistArtwork) {
   const albumId = normalizeAppleId(rawId);
   if (!albumId) return Promise.resolve(null);
 
-  const displayType = artworkType === 'square' ? 'square' : 'tall';
   const cacheKey = (artistArtwork ? 'artist:' : 'album:')
-    + albumId + ':' + displayType + ':' + appleRegion(country);
+    + albumId + ':square:' + appleRegion(country);
 
   return cachedLookup(cacheKey, function () {
     if (artistArtwork) {
-      return getAppleArtistArtwork(albumId, country, displayType);
+      return getAppleArtistArtwork(albumId, country);
     }
-    return getAppleAlbumArtwork(albumId, country, displayType);
+    return getAppleAlbumArtwork(albumId, country);
   });
 }
 
 return {
   id: 'fluid',
   name: 'fluid',
-  author: 'Your Name',
+  author: 'alx12',
   version: '1.0.0',
   description: 'Apple Music editorial motion art with TIDAL videoCover fallback matched by ISRC.',
   type: 'ARTWORK',
 
   getAnimatedArtwork: function (albumId, country, type) {
-    return getArtwork(albumId, country, type, false);
+    return getArtwork(albumId, country, false);
   },
 
   getAnimatedArtistArtwork: function (artistId, country, type) {
-    return getArtwork(artistId, country, type, true);
+    return getArtwork(artistId, country, true);
   }
 };
